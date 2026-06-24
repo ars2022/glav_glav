@@ -88,37 +88,53 @@
 
 <script>
   window.addEventListener('DOMContentLoaded', function() {
-    console.log('Arsendjer загружен');
-
     if (typeof Paho === 'undefined') {
       document.getElementById('loginMsg').innerText = 'Ошибка загрузки библиотеки. Проверьте интернет.';
       return;
     }
 
-    // ==================== MQTT ====================
     let client = null;
     let myPublicId = '';
     let mySecret = '';
     let myName = '';
-    const BROKER = 'wss://test.mosquitto.org:8081/mqtt';
+    // Новый брокер – HiveMQ (бесплатный публичный кластер)
+    const BROKER = 'wss://broker.hivemq.com:8000/mqtt';
+    let connectTimer = null;
 
     function connectMQTT() {
       if (client && client.isConnected()) return;
+
       client = new Paho.MQTT.Client(BROKER, myPublicId + '_' + Math.random().toString(36).substr(2,8));
       client.onConnectionLost = () => {
         console.warn('MQTT потеряно, переподключение...');
         setTimeout(connectMQTT, 3000);
       };
       client.onMessageArrived = onMessage;
+
+      // Устанавливаем таймаут на 5 секунд
+      connectTimer = setTimeout(() => {
+        if (client && !client.isConnected()) {
+          client.disconnect();
+          document.getElementById('loginMsg').innerText = 'Сервер недоступен. Попробуйте позже или смените брокера.';
+          resetButtons();
+        }
+      }, 5000);
+
       client.connect({
         onSuccess: () => {
+          clearTimeout(connectTimer);
           client.subscribe('arsendjer/' + myPublicId);
           console.log('MQTT подключен');
+          showMain();
         },
         onFailure: (err) => {
+          clearTimeout(connectTimer);
           console.error('MQTT ошибка', err.errorMessage);
-          document.getElementById('loginMsg').innerText = 'Ошибка подключения к серверу. Попробуйте позже.';
-        }
+          document.getElementById('loginMsg').innerText = 'Не удалось подключиться к серверу: ' + err.errorMessage;
+          resetButtons();
+        },
+        timeout: 5,
+        keepAliveInterval: 30
       });
     }
 
@@ -129,9 +145,7 @@
         saveMessage(data.from, data);
         if (currentChatId === data.from) renderChat(data.from);
         updateContactList();
-      } catch(e) {
-        console.error('Ошибка обработки сообщения', e);
-      }
+      } catch(e) {}
     }
 
     function sendTo(contactId, payload) {
@@ -146,7 +160,6 @@
       saveMessage(contactId, payload);
     }
 
-    // ==================== Хранилище ====================
     function getHistory(contactId) {
       return JSON.parse(localStorage.getItem('chat_' + myPublicId + '_' + contactId) || '[]');
     }
@@ -158,7 +171,6 @@
       if (currentChatId === contactId) renderChat(contactId);
     }
 
-    // ==================== Экраны ====================
     const loginScreen = document.getElementById('loginScreen');
     const mainScreen = document.getElementById('mainScreen');
     const chatScreen = document.getElementById('chatScreen');
@@ -170,8 +182,17 @@
       chatScreen.classList.remove('active');
       document.getElementById('currentNameDisplay').innerText = myName;
       updateContactList();
-      console.log('Главный экран показан');
+      resetButtons();
     }
+
+    function resetButtons() {
+      document.querySelectorAll('#loginScreen button').forEach(btn => {
+        btn.disabled = false;
+        if (btn.id === 'registerBtn') btn.textContent = '✍️ Зарегистрироваться';
+        if (btn.id === 'loginBtn') btn.textContent = '🔑 Войти';
+      });
+    }
+
     function showChat(contactId) {
       loginScreen.classList.remove('active');
       mainScreen.classList.remove('active');
@@ -181,7 +202,6 @@
       renderChat(contactId);
     }
 
-    // ==================== Контакты ====================
     function getContacts() {
       return JSON.parse(localStorage.getItem('contacts_' + myPublicId) || '[]');
     }
@@ -207,7 +227,6 @@
       });
     }
 
-    // ==================== Чат ====================
     function renderChat(contactId) {
       const container = document.getElementById('chatMessages');
       const hist = getHistory(contactId);
@@ -223,24 +242,19 @@
         } else {
           content = msg.text || '';
         }
-        div.innerHTML = `
-          <div style="font-weight:600;font-size:0.85em;">${msg.name || msg.from}</div>
-          ${content}
-          <div style="font-size:0.7em; color:gray; text-align:right;">${new Date(msg.time).toLocaleTimeString()}</div>
-        `;
+        div.innerHTML = `<div style="font-weight:600;font-size:0.85em;">${msg.name || msg.from}</div>${content}<div style="font-size:0.7em;color:gray;text-align:right;">${new Date(msg.time).toLocaleTimeString()}</div>`;
         container.appendChild(div);
       });
       container.scrollTop = container.scrollHeight;
     }
 
-    // ==================== Отправка файлов ====================
     function uploadToCatbox(file, callback) {
       const fd = new FormData();
       fd.append('reqtype', 'fileupload');
       fd.append('fileToUpload', file);
       const xhr = new XMLHttpRequest();
       xhr.open('POST', 'https://catbox.moe/user/api.php', true);
-      xhr.onload = function() {
+      xhr.onload = () => {
         if (xhr.status === 200 && xhr.responseText.startsWith('http')) {
           callback(null, xhr.responseText.trim());
         } else {
@@ -255,18 +269,11 @@
       if (!currentChatId) return;
       uploadToCatbox(file, (err, url) => {
         if (err) { alert('Ошибка загрузки: ' + err.message); return; }
-        const payload = {
-          from: myPublicId,
-          name: myName,
-          type: 'file',
-          url: url,
-          filename: file.name || 'file'
-        };
-        sendTo(currentChatId, payload);
+        sendTo(currentChatId, { type: 'file', url, filename: file.name || 'file' });
       });
     }
 
-    // ==================== Голосовые ====================
+    // Голосовые
     let mediaRecorder = null;
     let audioChunks = [];
     document.getElementById('recordVoiceBtn').addEventListener('click', async () => {
@@ -289,8 +296,7 @@
         mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
         mediaRecorder.onstop = () => {
           const blob = new Blob(audioChunks, { type: 'audio/webm' });
-          const file = new File([blob], 'voice.webm', { type: 'audio/webm' });
-          sendFileMessage(file);
+          sendFileMessage(new File([blob], 'voice.webm', { type: 'audio/webm' }));
           stream.getTracks().forEach(t => t.stop());
         };
         mediaRecorder.start();
@@ -301,7 +307,7 @@
       }
     });
 
-    // ==================== Аутентификация ====================
+    // Аутентификация с таймаутом
     function authenticate(event) {
       const btn = event.target;
       btn.disabled = true;
@@ -314,37 +320,26 @@
 
       if (!pub || !sec || !name) {
         document.getElementById('loginMsg').innerText = 'Заполни все поля';
-        btn.disabled = false;
-        btn.textContent = (btn.id === 'registerBtn' ? '✍️ Зарегистрироваться' : '🔑 Войти');
+        resetButtons();
         return;
       }
       if (pub.includes(' ')) {
         document.getElementById('loginMsg').innerText = 'ID не должен содержать пробелов';
-        btn.disabled = false;
-        btn.textContent = (btn.id === 'registerBtn' ? '✍️ Зарегистрироваться' : '🔑 Войти');
+        resetButtons();
         return;
       }
 
       myPublicId = pub;
       mySecret = sec;
       myName = name;
-
-      connectMQTT();
-      showMain();
-
       localStorage.setItem('ars_pub', myPublicId);
       localStorage.setItem('ars_name', myName);
-
-      console.log('Вход выполнен: ' + myPublicId);
-      btn.disabled = false;
-      btn.textContent = (btn.id === 'registerBtn' ? '✍️ Зарегистрироваться' : '🔑 Войти');
+      connectMQTT();
     }
 
-    // Назначаем обработчики
     document.getElementById('registerBtn').addEventListener('click', authenticate);
     document.getElementById('loginBtn').addEventListener('click', authenticate);
 
-    // Смена имени
     document.getElementById('changeNameBtn').addEventListener('click', () => {
       const newName = prompt('Введи новое имя:', myName);
       if (newName && newName.trim() !== '') {
@@ -354,7 +349,6 @@
       }
     });
 
-    // Остальные кнопки
     document.getElementById('addContactBtn').addEventListener('click', () => {
       const id = document.getElementById('addContactInput').value.trim();
       if (id) addContact(id);
@@ -380,19 +374,17 @@
       const input = document.getElementById('messageInput');
       const text = input.value.trim();
       if (!text || !currentChatId) return;
-      sendTo(currentChatId, { type: 'text', text: text });
+      sendTo(currentChatId, { type: 'text', text });
       input.value = '';
     });
 
     document.getElementById('attachPhotoBtn').addEventListener('click', () => {
-      const inp = document.createElement('input');
-      inp.type = 'file'; inp.accept = 'image/*';
+      const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*';
       inp.onchange = () => { if (inp.files[0]) sendFileMessage(inp.files[0]); };
       inp.click();
     });
     document.getElementById('attachVideoBtn').addEventListener('click', () => {
-      const inp = document.createElement('input');
-      inp.type = 'file'; inp.accept = 'video/*';
+      const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'video/*';
       inp.onchange = () => { if (inp.files[0]) sendFileMessage(inp.files[0]); };
       inp.click();
     });
